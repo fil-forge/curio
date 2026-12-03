@@ -451,11 +451,11 @@ func (p *PDPService) handleAddPieceToDataSet(w http.ResponseWriter, r *http.Requ
 			var insID int64
 			var insSigned sql.NullString
 			err := txdb.QueryRow(`
-				INSERT INTO pdp_piece_add_intents (service, data_set, extra_data_hash)
-				VALUES ($1, $2, $3)
+				INSERT INTO pdp_piece_add_intents (service, data_set, extra_data_hash, extra_data)
+				VALUES ($1, $2, $3, $4)
 				ON CONFLICT (service, data_set, extra_data_hash) DO NOTHING
 				RETURNING id, signed_hash
-			`, serviceLabel, dataSetIdUint64, extraDataHash).Scan(&insID, &insSigned)
+			`, serviceLabel, dataSetIdUint64, extraDataHash, nullableBytes(extraDataBytes)).Scan(&insID, &insSigned)
 			if err != nil && !errors.Is(err, pgx.ErrNoRows) && !strings.Contains(strings.ToLower(err.Error()), "no rows") {
 				return false, fmt.Errorf("insert add intent: %w", err)
 			}
@@ -652,6 +652,13 @@ func (p *PDPService) insertPieceAdds(txdb *harmonydb.Tx, dataSetId *uint64, txHa
 		}
 	}
 	return nil
+}
+
+func nullableBytes(b []byte) any {
+	if len(b) == 0 {
+		return nil
+	}
+	return b
 }
 
 // placePieceRefs copies each parked piece into the hash space its data sets require.
