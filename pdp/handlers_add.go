@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"math/big"
 	"net/http"
 	"path"
@@ -26,7 +27,9 @@ import (
 
 	"github.com/filecoin-project/curio/harmony/harmonydb"
 	"github.com/filecoin-project/curio/lib/keysmith"
+	"github.com/filecoin-project/curio/lib/filecoinpayment"
 	"github.com/filecoin-project/curio/pdp/contract"
+	"github.com/filecoin-project/curio/pdp/contract/FWSS"
 	"github.com/filecoin-project/curio/tasks/hashspace"
 )
 
@@ -439,23 +442,36 @@ func (p *PDPService) handleAddPieceToDataSet(w http.ResponseWriter, r *http.Requ
 	// Step 9: Record the add intent DURABLY before broadcast, and pre-insert piece_adds bound to the intent.
 	intentID := int64(0)
 	var existingSignedHash sql.NullString
+	var intentHashHex string
+	// Precompute payer cost for this add, derived from FWSS + Filecoin Pay state.
+	payerLockupDelta, payerRateDelta, payerOneTime, payerToken, pcErr := p.computePayerCost(workCtx, dataSetIdUint64, payload.Pieces, subPieceInfoMap)
+	if pcErr != nil {
+		log.Warnw("Failed to compute payer cost; proceeding without it", "error", pcErr, "dataSetId", dataSetId)
+	}
 	// Whether this request owns the newly-created intent (responsible for sending).
 	ownsIntent := false
 	{
 		// Compute idempotency key as sha256(extraData) + (service, dataSetId).
 		sum := sha256.Sum256(append([]byte(nil), extraDataBytes...))
 		extraDataHash := sum[:]
+		intentHashHex = "0x" + strings.ToLower(fmt.Sprintf("%x", extraDataHash))
 
 		_, ierr := p.db.BeginTransaction(workCtx, func(txdb *harmonydb.Tx) (bool, error) {
 			// Attempt to insert a fresh intent.
 			var insID int64
 			var insSigned sql.NullString
 			err := txdb.QueryRow(`
-				INSERT INTO pdp_piece_add_intents (service, data_set, extra_data_hash, extra_data)
-				VALUES ($1, $2, $3, $4)
+				INSERT INTO pdp_piece_add_intents (
+					service, data_set, extra_data_hash, extra_data,
+					payer_lockup_delta, payer_rate_delta, payer_one_time, payer_token
+				)
+				VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
 				ON CONFLICT (service, data_set, extra_data_hash) DO NOTHING
 				RETURNING id, signed_hash
-			`, serviceLabel, dataSetIdUint64, extraDataHash, nullableBytes(extraDataBytes)).Scan(&insID, &insSigned)
+			`,
+				serviceLabel, dataSetIdUint64, extraDataHash, nullableBytes(extraDataBytes),
+				bigIntArgOrNull(payerLockupDelta), bigIntArgOrNull(payerRateDelta), bigIntArgOrNull(payerOneTime), nullableString(payerToken),
+			).Scan(&insID, &insSigned)
 			if err != nil && !errors.Is(err, pgx.ErrNoRows) && !strings.Contains(strings.ToLower(err.Error()), "no rows") {
 				return false, fmt.Errorf("insert add intent: %w", err)
 			}
@@ -504,6 +520,19 @@ func (p *PDPService) handleAddPieceToDataSet(w http.ResponseWriter, r *http.Requ
 						return false, err
 					}
 				}
+				// Upsert payer cost on the existing intent when we own it and insert succeeded earlier with NULLs.
+				if pcErr == nil {
+					if _, err := txdb.Exec(`
+						UPDATE pdp_piece_add_intents
+						SET payer_lockup_delta = COALESCE(payer_lockup_delta, $2),
+						    payer_rate_delta   = COALESCE(payer_rate_delta,   $3),
+						    payer_one_time     = COALESCE(payer_one_time,     $4),
+						    payer_token        = COALESCE(payer_token,        $5)
+						WHERE id = $1
+					`, intentID, bigIntArgOrNull(payerLockupDelta), bigIntArgOrNull(payerRateDelta), bigIntArgOrNull(payerOneTime), nullableString(payerToken)); err != nil {
+						return false, fmt.Errorf("updating payer cost on intent: %w", err)
+					}
+				}
 			}
 			return true, nil
 		}, harmonydb.OptionRetry())
@@ -517,7 +546,22 @@ func (p *PDPService) handleAddPieceToDataSet(w http.ResponseWriter, r *http.Requ
 	if existingSignedHash.Valid && existingSignedHash.String != "" {
 		loc := path.Join("/pdp/data-sets", dataSetIdStr, "pieces/added", strings.ToLower(existingSignedHash.String))
 		w.Header().Set("Location", loc)
+		// Include a JSON body with txHash/intentHash and payerCost echo (if present).
+		resp := map[string]any{
+			"txHash":     strings.ToLower(existingSignedHash.String),
+			"intentHash": intentHashHex,
+		}
+		if pcErr == nil && payerToken != "" {
+			resp["payerCost"] = map[string]string{
+				"lockupDelta": payerLockupDelta.String(),
+				"rateDelta":   payerRateDelta.String(),
+				"oneTime":     payerOneTime.String(),
+				"token":       strings.ToLower(payerToken),
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusCreated)
+		_ = json.NewEncoder(w).Encode(resp)
 		return
 	}
 
@@ -612,7 +656,21 @@ func (p *PDPService) handleAddPieceToDataSet(w http.ResponseWriter, r *http.Requ
 
 	// Step 10: Respond with 201 Created
 	w.Header().Set("Location", path.Join("/pdp/data-sets", dataSetIdStr, "pieces/added", txHashLower))
+	resp := map[string]any{
+		"txHash":     txHashLower,
+		"intentHash": intentHashHex,
+	}
+	if pcErr == nil && payerToken != "" {
+		resp["payerCost"] = map[string]string{
+			"lockupDelta": payerLockupDelta.String(),
+			"rateDelta":   payerRateDelta.String(),
+			"oneTime":     payerOneTime.String(),
+			"token":       strings.ToLower(payerToken),
+		}
+	}
+	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusCreated)
+	_ = json.NewEncoder(w).Encode(resp)
 }
 
 func (p *PDPService) insertPieceAdds(txdb *harmonydb.Tx, dataSetId *uint64, txHash string, pieces []AddPieceRequest, subPieceInfoMap map[string]*SubPieceInfo) error {
@@ -659,6 +717,102 @@ func nullableBytes(b []byte) any {
 		return nil
 	}
 	return b
+}
+
+func nullableString(s string) any {
+	if s == "" {
+		return nil
+	}
+	return s
+}
+
+func bigIntArgOrNull(v *big.Int) any {
+	if v == nil {
+		return nil
+	}
+	return v.String()
+}
+
+// computePayerCost derives the worst-case immediate payer cost at current pricing for this AddPieces request.
+// - rateDelta: ceil(PricePerTiBPerMonthNoCDN * sizeTiB / epochsPerMonth)
+// - lockupDelta: rateDelta * current PDP rail lockupPeriod
+// - oneTime: 0 (no one-time charge for adds; dataset creation is separate)
+// - token: FWSS pricing token address
+func (p *PDPService) computePayerCost(ctx context.Context, dataSetId uint64, pieces []AddPieceRequest, subPieceInfo map[string]*SubPieceInfo) (*big.Int, *big.Int, *big.Int, string, error) {
+	// Sum raw sizes over all subPieces in this request.
+	var totalRaw uint64
+	for _, ap := range pieces {
+		for _, sp := range ap.SubPieces {
+			if info := subPieceInfo[sp.subPieceCIDv1]; info != nil {
+				totalRaw += info.RawSize
+			}
+		}
+	}
+	if totalRaw == 0 {
+		return nil, nil, nil, "", fmt.Errorf("zero total size")
+	}
+	// Read FWSS service pricing.
+	addrs := contract.ContractAddresses()
+	viewAddr, err := contract.ResolveViewAddress(ctx, addrs.AllowedPublicRecordKeepers.FWSService, p.ethClient)
+	if err != nil {
+		return nil, nil, nil, "", fmt.Errorf("resolve FWSS view: %w", err)
+	}
+	fwss, err := FWSS.NewFilecoinWarmStorageServiceStateView(viewAddr, p.ethClient)
+	if err != nil {
+		return nil, nil, nil, "", fmt.Errorf("bind FWSS view: %w", err)
+	}
+	pricing, err := fwss.GetServicePrice(contract.EthCallOpts(ctx))
+	if err != nil {
+		return nil, nil, nil, "", fmt.Errorf("FWSS.getServicePrice: %w", err)
+	}
+	token := pricing.TokenAddress.Hex()
+	// monthlyDelta = pricePerTiBPerMonth * sizeBytes / 2^40 (ceil)
+	price := pricing.PricePerTiBPerMonthNoCDN
+	if price == nil {
+		return nil, nil, nil, "", fmt.Errorf("FWSS service price unavailable")
+	}
+	epochsPerMonth := pricing.EpochsPerMonth
+	if epochsPerMonth == nil || epochsPerMonth.Sign() <= 0 {
+		return nil, nil, nil, "", fmt.Errorf("FWSS epochsPerMonth invalid")
+	}
+	size := new(big.Int).SetUint64(totalRaw)
+	// Scale numerator and divide with ceil: (price*size + denom - 1)/denom
+	denomTiB := new(big.Int).Lsh(big.NewInt(1), 40) // 2^40
+	num := new(big.Int).Mul(price, size)
+	monthlyDelta := ceilDiv(num, denomTiB)
+	// rateDelta = ceil(monthlyDelta / epochsPerMonth)
+	rateDelta := ceilDiv(monthlyDelta, epochsPerMonth)
+	// Load PDP rail lockup period.
+	var pdpRailID sql.NullInt64
+	_ = p.db.QueryRow(ctx, `SELECT pdp_rail_id FROM pdp_data_set_rails WHERE data_set = $1`, int64(dataSetId)).Scan(&pdpRailID)
+	var lockupDelta *big.Int
+	if pdpRailID.Valid && pdpRailID.Int64 > 0 {
+		payAddr, err := filecoinpayment.PaymentContractAddress()
+		if err == nil {
+			pay, perr := filecoinpayment.NewPaymentsCaller(payAddr, p.ethClient)
+			if perr == nil {
+				view, verr := pay.GetRail(contract.EthCallOpts(ctx), big.NewInt(pdpRailID.Int64))
+				if verr == nil && view.LockupPeriod != nil {
+					lockupDelta = new(big.Int).Mul(rateDelta, view.LockupPeriod)
+				}
+			}
+		}
+	}
+	if lockupDelta == nil {
+		// Fallback: assume zero if rail unknown; caller reserves rateDelta only.
+		lockupDelta = big.NewInt(0)
+	}
+	oneTime := big.NewInt(0)
+	return lockupDelta, rateDelta, oneTime, token, nil
+}
+
+func ceilDiv(x, y *big.Int) *big.Int {
+	if y.Sign() <= 0 {
+		return big.NewInt(0)
+	}
+	// (x + y - 1) / y
+	t := new(big.Int).Add(x, new(big.Int).Sub(y, big.NewInt(1)))
+	return t.Div(t, y)
 }
 
 // placePieceRefs copies each parked piece into the hash space its data sets require.
