@@ -529,7 +529,8 @@ func (p *PDPService) handleAddPieceToDataSet(w http.ResponseWriter, r *http.Requ
 
 	// Step 10: Send the transaction after durable intent is recorded
 	reason := "pdp-addpieces"
-	txHash, err := p.sender.Send(workCtx, fromAddress, txEth, reason)
+	const addPiecesGasOverestimate = 1.25
+	txHash, err := p.sender.SendWithGasOverestimate(workCtx, fromAddress, txEth, reason, addPiecesGasOverestimate)
 	if err != nil {
 		log.Errorf("Failed to send transaction: %+v", err)
 		// Leave the intent and placeholder rows; client may retry and see 409 until resend succeeds.
